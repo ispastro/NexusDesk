@@ -6,6 +6,7 @@ import json
 import redis
 from groq import Groq
 from qdrant_client import QdrantClient, models
+from database import get_tenant_config
 
 load_dotenv()
 
@@ -73,8 +74,12 @@ def retrieve_context(query: str, tenant_id: str, top_k: int = 3):
 
 
 @app.post("/chat")
-def chat(request: ChatRequest):
-    tenant_id = "tenant_demo_saas"  # hardcoded for now, same as ingest.py
+async def chat(request: ChatRequest):
+    tenant_id = "tenant_demo_saas"  # still hardcoded — dynamic resolution is the next piece, not this one
+
+    tenant_config = await get_tenant_config(tenant_id, r)
+    if tenant_config is None:
+        return {"error": f"Unknown tenant: {tenant_id}"}
 
     retrieved_context = retrieve_context(request.message, tenant_id)
 
@@ -83,9 +88,7 @@ def chat(request: ChatRequest):
     system_prompt = {
         "role": "system",
         "content": (
-            "You are a helpful support agent. Answer the user's question "
-            "using ONLY the following context. If the answer isn't in the "
-            "context, say you don't have that information.\n\n"
+            f"{tenant_config['system_prompt']}\n\n"
             f"Context:\n{retrieved_context}"
         )
     }
