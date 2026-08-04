@@ -1,7 +1,7 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base, Mapped, mapped_column
-from sqlalchemy import String, JSON, select, ForeignKey, Boolean, DateTime
 from datetime import datetime, timezone
+from sqlalchemy import String, JSON, select, ForeignKey, Boolean, DateTime, Integer
 import os
 import json
 from dotenv import load_dotenv
@@ -37,6 +37,18 @@ class ApiKey(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
+
+class Escalation(Base):
+    __tablename__ = "escalations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String, ForeignKey("tenants.id"), nullable=False)
+    session_id: Mapped[str] = mapped_column(String, nullable=False)
+    question: Mapped[str] = mapped_column(String, nullable=False)
+    confidence: Mapped[int] = mapped_column(Integer, nullable=False)
+    reasoning: Mapped[str] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 async def init_db():
     async with engine.begin() as conn:
@@ -88,3 +100,16 @@ async def resolve_tenant_from_api_key(api_key: str):
         await session.commit()
 
         return key_record.tenant_id
+
+
+async def log_escalation(tenant_id: str, session_id: str, question: str, confidence: int, reasoning: str):
+    async with async_session() as session:
+        escalation = Escalation(
+            tenant_id=tenant_id,
+            session_id=session_id,
+            question=question,
+            confidence=confidence,
+            reasoning=reasoning,
+        )
+        session.add(escalation)
+        await session.commit()    

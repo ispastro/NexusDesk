@@ -3,10 +3,11 @@ from pydantic import BaseModel
 from dotenv import load_dotenv
 import os
 import json
+import asyncio
 import redis
 from groq import Groq
 from qdrant_client import QdrantClient, models
-from database import get_tenant_config, resolve_tenant_from_api_key
+from database import get_tenant_config, resolve_tenant_from_api_key, log_escalation
 
 load_dotenv()
 
@@ -26,7 +27,6 @@ COLLECTION_NAME = "nexusdesk_kb"
 MAX_HISTORY_MESSAGES = 10
 SESSION_TTL_SECONDS = 60 * 60 * 24
 CONFIDENCE_THRESHOLD = 60  # below this, escalate instead of answering
-
 
 qdrant = QdrantClient(
     url=os.getenv("QDRANT_URL"),
@@ -109,10 +109,6 @@ def ensure_collection_exists():
         )
 
 
-
-
-
-
 @app.post("/chat")
 async def chat(request: ChatRequest, x_api_key: str = Header(...)):
     tenant_id = await resolve_tenant_from_api_key(x_api_key)
@@ -165,6 +161,11 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
 
     escalated = confidence < CONFIDENCE_THRESHOLD
 
+    if escalated:
+        asyncio.create_task(
+            log_escalation(tenant_id, request.session_id, request.message, confidence, reasoning)
+        )
+
     history.append({"role": "user", "content": request.message})
     history.append({"role": "assistant", "content": answer})
     save_history(request.session_id, history)
@@ -176,6 +177,7 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
         "escalated": escalated,
         "reasoning": reasoning
     }
+
 
 @app.post("/tenants/{tenant_id}/documents")
 async def upload_document(
