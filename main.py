@@ -25,6 +25,8 @@ EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 COLLECTION_NAME = "nexusdesk_kb"
 MAX_HISTORY_MESSAGES = 10
 SESSION_TTL_SECONDS = 60 * 60 * 24
+CONFIDENCE_THRESHOLD = 60  # below this, escalate instead of answering
+
 
 qdrant = QdrantClient(
     url=os.getenv("QDRANT_URL"),
@@ -107,6 +109,10 @@ def ensure_collection_exists():
         )
 
 
+
+
+
+
 @app.post("/chat")
 async def chat(request: ChatRequest, x_api_key: str = Header(...)):
     tenant_id = await resolve_tenant_from_api_key(x_api_key)
@@ -125,7 +131,14 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
         "role": "system",
         "content": (
             f"{tenant_config['system_prompt']}\n\n"
-            f"Context:\n{retrieved_context}"
+            f"Context:\n{retrieved_context}\n\n"
+            "Respond ONLY with valid JSON in this exact format:\n"
+            '{"answer": "your answer here", "confidence": <0-100 integer>, '
+            '"reasoning": "brief explanation of your confidence level"}\n\n'
+            "Confidence guidance:\n"
+            "- 80-100: the context directly and completely answers the question\n"
+            "- 40-79: the context partially answers it, or requires some inference\n"
+            "- 0-39: the context does not contain relevant information"
         )
     }
 
@@ -134,19 +147,35 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
     response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         max_tokens=500,
-        messages=messages_to_send
+        messages=messages_to_send,
+        response_format={"type": "json_object"}
     )
-    reply_text = response.choices[0].message.content
+
+    raw_reply = response.choices[0].message.content
+
+    try:
+        parsed = json.loads(raw_reply)
+        answer = parsed.get("answer", "")
+        confidence = parsed.get("confidence", 0)
+        reasoning = parsed.get("reasoning", "")
+    except json.JSONDecodeError:
+        answer = raw_reply
+        confidence = 0
+        reasoning = "Failed to parse structured response"
+
+    escalated = confidence < CONFIDENCE_THRESHOLD
 
     history.append({"role": "user", "content": request.message})
-    history.append({"role": "assistant", "content": reply_text})
+    history.append({"role": "assistant", "content": answer})
     save_history(request.session_id, history)
 
     return {
         "session_id": request.session_id,
-        "reply": reply_text
+        "reply": answer,
+        "confidence": confidence,
+        "escalated": escalated,
+        "reasoning": reasoning
     }
-
 
 @app.post("/tenants/{tenant_id}/documents")
 async def upload_document(
