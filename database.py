@@ -1,6 +1,7 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base, Mapped, mapped_column
-from sqlalchemy import String, JSON, select
+from sqlalchemy import String, JSON, select, ForeignKey, Boolean, DateTime
+from datetime import datetime, timezone
 import os
 import json
 from dotenv import load_dotenv
@@ -24,6 +25,17 @@ class Tenant(Base):
     system_prompt: Mapped[str] = mapped_column(String, nullable=False)
     allowed_tools: Mapped[list] = mapped_column(JSON, default=list)
     branding: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # the actual key value
+    tenant_id: Mapped[str] = mapped_column(String, ForeignKey("tenants.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)  # e.g. "Production Widget"
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 async def init_db():
@@ -60,3 +72,19 @@ async def get_tenant_config(tenant_id: str, redis_client):
 
     redis_client.set(cache_key, json.dumps(config), ex=CONFIG_CACHE_TTL_SECONDS)
     return config
+
+
+async def resolve_tenant_from_api_key(api_key: str):
+    async with async_session() as session:
+        result = await session.execute(
+            select(ApiKey).where(ApiKey.id == api_key, ApiKey.is_active == True)
+        )
+        key_record = result.scalar_one_or_none()
+
+        if key_record is None:
+            return None
+
+        key_record.last_used_at = datetime.now(timezone.utc)
+        await session.commit()
+
+        return key_record.tenant_id

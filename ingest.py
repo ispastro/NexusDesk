@@ -4,14 +4,15 @@ from qdrant_client import QdrantClient, models
 
 load_dotenv()
 
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+COLLECTION_NAME = "nexusdesk_kb"
+TENANT_ID = "tenant_demo_saas"  # hardcoded for now — one tenant, Phase 4 makes this dynamic
+
 qdrant = QdrantClient(
     url=os.getenv("QDRANT_URL"),
     api_key=os.getenv("QDRANT_API_KEY"),
 )
-
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-COLLECTION_NAME = "nexusdesk_kb"
-TENANT_ID = "tenant_demo_saas"  # hardcoded for now — one tenant, Phase 4 makes this dynamic
+qdrant.set_model(EMBEDDING_MODEL, cache_dir=os.getenv("FASTEMBED_CACHE_PATH"))
 
 
 def chunk_text(text: str, chunk_size: int = 300, overlap: int = 50):

@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import os
@@ -6,7 +6,7 @@ import json
 import redis
 from groq import Groq
 from qdrant_client import QdrantClient, models
-from database import get_tenant_config
+from database import get_tenant_config, resolve_tenant_from_api_key
 
 load_dotenv()
 
@@ -21,15 +21,16 @@ r = redis.Redis(
     decode_responses=True
 )
 
-qdrant = QdrantClient(
-    url=os.getenv("QDRANT_URL"),
-    api_key=os.getenv("QDRANT_API_KEY"),
-)
-
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 COLLECTION_NAME = "nexusdesk_kb"
 MAX_HISTORY_MESSAGES = 10
 SESSION_TTL_SECONDS = 60 * 60 * 24
+
+qdrant = QdrantClient(
+    url=os.getenv("QDRANT_URL"),
+    api_key=os.getenv("QDRANT_API_KEY"),
+)
+qdrant.set_model(EMBEDDING_MODEL, cache_dir=os.getenv("FASTEMBED_CACHE_PATH"))
 
 
 @app.get("/health")
@@ -74,8 +75,10 @@ def retrieve_context(query: str, tenant_id: str, top_k: int = 3):
 
 
 @app.post("/chat")
-async def chat(request: ChatRequest):
-    tenant_id = "tenant_demo_saas"  # still hardcoded — dynamic resolution is the next piece, not this one
+async def chat(request: ChatRequest, x_api_key: str = Header(...)):
+    tenant_id = await resolve_tenant_from_api_key(x_api_key)
+    if tenant_id is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
     tenant_config = await get_tenant_config(tenant_id, r)
     if tenant_config is None:
