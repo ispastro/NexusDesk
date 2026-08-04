@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Path
 from pydantic import BaseModel
 from dotenv import load_dotenv
 import os
@@ -43,6 +43,11 @@ class ChatRequest(BaseModel):
     message: str
 
 
+class DocumentUploadRequest(BaseModel):
+    content: str
+    source_name: str = "uploaded_document"
+
+
 def get_history(session_id: str):
     raw = r.get(f"session:{session_id}")
     if raw is None:
@@ -72,6 +77,34 @@ def retrieve_context(query: str, tenant_id: str, top_k: int = 3):
 
     chunks = [point.payload["text"] for point in results]
     return "\n\n".join(chunks)
+
+
+def chunk_text(text: str, chunk_size: int = 300, overlap: int = 50):
+    words = text.split()
+    chunks = []
+    start = 0
+    while start < len(words):
+        end = start + chunk_size
+        chunk = " ".join(words[start:end])
+        chunks.append(chunk)
+        start += chunk_size - overlap
+    return chunks
+
+
+def ensure_collection_exists():
+    if not qdrant.collection_exists(COLLECTION_NAME):
+        qdrant.create_collection(
+            collection_name=COLLECTION_NAME,
+            vectors_config=models.VectorParams(
+                size=qdrant.get_embedding_size(EMBEDDING_MODEL),
+                distance=models.Distance.COSINE
+            )
+        )
+        qdrant.create_payload_index(
+            collection_name=COLLECTION_NAME,
+            field_name="tenant_id",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
 
 
 @app.post("/chat")
@@ -112,4 +145,46 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
     return {
         "session_id": request.session_id,
         "reply": reply_text
+    }
+
+
+@app.post("/tenants/{tenant_id}/documents")
+async def upload_document(
+    tenant_id: str = Path(...),
+    body: DocumentUploadRequest = ...,
+    x_api_key: str = Header(...)
+):
+    resolved_tenant_id = await resolve_tenant_from_api_key(x_api_key)
+    if resolved_tenant_id is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+    if resolved_tenant_id != tenant_id:
+        raise HTTPException(
+            status_code=403,
+            detail="API key does not have access to this tenant"
+        )
+
+    ensure_collection_exists()
+
+    chunks = chunk_text(body.content)
+    documents = [models.Document(text=chunk, model=EMBEDDING_MODEL) for chunk in chunks]
+    payloads = [
+        {"tenant_id": tenant_id, "text": chunk, "source": body.source_name}
+        for chunk in chunks
+    ]
+
+    existing_count = qdrant.count(collection_name=COLLECTION_NAME).count
+    ids = list(range(existing_count, existing_count + len(chunks)))
+
+    qdrant.upload_collection(
+        collection_name=COLLECTION_NAME,
+        vectors=documents,
+        payload=payloads,
+        ids=ids,
+    )
+
+    return {
+        "tenant_id": tenant_id,
+        "chunks_uploaded": len(chunks),
+        "source": body.source_name
     }
