@@ -50,6 +50,16 @@ class Escalation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # order_id
+    tenant_id: Mapped[str] = mapped_column(String, ForeignKey("tenants.id"), nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    eta: Mapped[str] = mapped_column(String, nullable=True)
+    carrier: Mapped[str] = mapped_column(String, nullable=True)
+
+
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -113,3 +123,14 @@ async def log_escalation(tenant_id: str, session_id: str, question: str, confide
         )
         session.add(escalation)
         await session.commit()    
+
+
+async def get_order_status(tenant_id: str, order_id: str):
+    async with async_session() as session:
+        result = await session.execute(
+            select(Order).where(Order.id == order_id, Order.tenant_id == tenant_id)
+        )
+        order = result.scalar_one_or_none()
+        if order is None:
+            return {"error": f"No order found with ID {order_id}"}
+        return {"status": order.status, "eta": order.eta, "carrier": order.carrier}        

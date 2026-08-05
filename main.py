@@ -7,7 +7,7 @@ import asyncio
 import redis
 from groq import Groq
 from qdrant_client import QdrantClient, models
-from database import get_tenant_config, resolve_tenant_from_api_key, log_escalation
+from database import get_tenant_config, resolve_tenant_from_api_key, log_escalation, get_order_status
 
 load_dotenv()
 
@@ -27,6 +27,29 @@ COLLECTION_NAME = "nexusdesk_kb"
 MAX_HISTORY_MESSAGES = 10
 SESSION_TTL_SECONDS = 60 * 60 * 24
 CONFIDENCE_THRESHOLD = 60  # below this, escalate instead of answering
+
+AVAILABLE_TOOLS = {
+    "check_order_status": {
+        "schema": {
+            "type": "function",
+            "function": {
+                "name": "check_order_status",
+                "description": "Look up the current shipping status of a customer's order by order ID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {
+                            "type": "string",
+                            "description": "The order ID, e.g. '4521'"
+                        }
+                    },
+                    "required": ["order_id"]
+                }
+            }
+        },
+        "handler": get_order_status,  # async function(tenant_id, order_id)
+    }
+}
 
 qdrant = QdrantClient(
     url=os.getenv("QDRANT_URL"),
@@ -120,45 +143,103 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
         return {"error": f"Unknown tenant: {tenant_id}"}
 
     retrieved_context = retrieve_context(request.message, tenant_id)
-
     history = get_history(request.session_id)
 
-    system_prompt = {
+    allowed_tool_names = tenant_config.get("allowed_tools", [])
+    tenant_tools = [
+        AVAILABLE_TOOLS[name]["schema"]
+        for name in allowed_tool_names
+        if name in AVAILABLE_TOOLS
+    ]
+    print("DEBUG allowed_tool_names:", allowed_tool_names)
+    print("DEBUG tenant_tools:", tenant_tools)
+
+    base_system_prompt = {
         "role": "system",
         "content": (
             f"{tenant_config['system_prompt']}\n\n"
             f"Context:\n{retrieved_context}\n\n"
-            "Respond ONLY with valid JSON in this exact format:\n"
-            '{"answer": "your answer here", "confidence": <0-100 integer>, '
-            '"reasoning": "brief explanation of your confidence level"}\n\n'
-            "Confidence guidance:\n"
-            "- 80-100: the context directly and completely answers the question\n"
-            "- 40-79: the context partially answers it, or requires some inference\n"
-            "- 0-39: the context does not contain relevant information"
+            "If a tool is available and relevant to the question, use it. "
+            "Otherwise answer directly from the context."
         )
     }
 
-    messages_to_send = [system_prompt] + history + [{"role": "user", "content": request.message}]
+    messages_to_send = [base_system_prompt] + history + [{"role": "user", "content": request.message}]
 
-    response = client.chat.completions.create(
+    # Phase 1: let the model decide whether to call a tool
+    first_response = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         max_tokens=500,
         messages=messages_to_send,
+        tools=tenant_tools if tenant_tools else None,
+    )
+
+    first_message = first_response.choices[0].message
+    tool_calls = getattr(first_message, "tool_calls", None)
+
+    if tool_calls:
+        # Execute each requested tool call for real
+        messages_to_send.append({
+            "role": "assistant",
+            "content": first_message.content or "",
+            "tool_calls": [tc.model_dump() for tc in tool_calls]
+        })
+
+        for tool_call in tool_calls:
+            tool_name = tool_call.function.name
+            tool_args = json.loads(tool_call.function.arguments)
+
+            if tool_name in AVAILABLE_TOOLS:
+                handler = AVAILABLE_TOOLS[tool_name]["handler"]
+                tool_result = await handler(tenant_id, **tool_args)
+            else:
+                tool_result = {"error": f"Unknown tool: {tool_name}"}
+
+            messages_to_send.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": json.dumps(tool_result)
+            })
+
+    tool_was_used = bool(tool_calls)
+
+    structured_instructions = {
+        "role": "system",
+        "content": (
+            "Respond ONLY with valid JSON in this exact format:\n"
+            '{"answer": "your answer here", "confidence": <0-100 integer>, '
+            '"reasoning": "brief explanation of your confidence level"}\n\n'
+            + (
+                "A tool was already called and returned real, authoritative data above. "
+                "If your answer is based on that tool result, confidence should be 80-100, "
+                "since tool results are ground truth, not inference.\n\n"
+                if tool_was_used else ""
+            ) +
+            "Confidence guidance:\n"
+            "- 80-100: the context or tool result directly and completely answers the question\n"
+            "- 40-79: partial information, or requires some inference\n"
+            "- 0-39: no relevant information available"
+        )
+    }
+    final_response = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        max_tokens=500,
+        messages=messages_to_send + [structured_instructions],
         response_format={"type": "json_object"}
     )
 
-    raw_reply = response.choices[0].message.content
+    raw_reply = final_response.choices[0].message.content
 
     try:
         parsed = json.loads(raw_reply)
-        answer = parsed.get("answer", "")
-        confidence = parsed.get("confidence", 0)
-        reasoning = parsed.get("reasoning", "")
-    except json.JSONDecodeError:
+        answer = parsed.get("answer") or ""
+        confidence = parsed.get("confidence")
+        confidence = int(confidence) if confidence is not None else 0
+        reasoning = parsed.get("reasoning") or ""
+    except (json.JSONDecodeError, ValueError, TypeError):
         answer = raw_reply
         confidence = 0
         reasoning = "Failed to parse structured response"
-
     escalated = confidence < CONFIDENCE_THRESHOLD
 
     if escalated:
