@@ -1,5 +1,6 @@
 import asyncio
-from database import async_session, Tenant
+from app.db.session import async_session
+from app.db.models import Tenant
 from sqlalchemy import select
 
 

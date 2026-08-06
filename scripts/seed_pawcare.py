@@ -1,7 +1,8 @@
 import asyncio
-from database import async_session, Tenant, ApiKey
-from sqlalchemy import select
 import secrets
+from app.db.session import async_session
+from app.db.models import Tenant, ApiKey
+from sqlalchemy import select
 
 
 def generate_api_key():
@@ -30,7 +31,7 @@ async def seed():
             branding={"primary_color": "#2D9C6F", "logo_url": None},
         )
         session.add(tenant)
-        await session.commit()  # tenant must exist in the DB before we insert a key referencing it
+        await session.commit()
         print("Seeded tenant: tenant_pawcare_vet")
 
     async with async_session() as session:
@@ -43,9 +44,7 @@ async def seed():
         )
         session.add(api_key)
         await session.commit()
-
         print(f"API key:\n{key_value}")
-        print("\nSave this now — you'll need it for testing.")
 
 
 if __name__ == "__main__":

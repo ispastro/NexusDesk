@@ -1,6 +1,7 @@
 import asyncio
 import secrets
-from database import async_session, ApiKey
+from app.db.session import async_session
+from app.db.models import ApiKey
 
 
 def generate_api_key():
@@ -21,7 +22,6 @@ async def seed():
         await session.commit()
 
     print(f"Created API key for tenant_demo_saas:\n{key_value}")
-    print("\nSave this now — you'll need it for testing.")
 
 
 if __name__ == "__main__":
