@@ -1,0 +1,8 @@
+vemv/
+__pycache__/
+.env
+.git
+.gitignore
+*.pyc
+kb_sample.txt
+kb_sample_vet.txt
