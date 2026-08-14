@@ -1,10 +1,32 @@
 import os
+import sys
 from dotenv import load_dotenv
 import redis
 from groq import Groq
 from qdrant_client import QdrantClient
 
 load_dotenv()
+
+# ---------------------------------------------------------------------------
+# Required environment variables — fail fast at startup, not mid-request
+# ---------------------------------------------------------------------------
+_REQUIRED_ENV_VARS = [
+    "GROQ_API_KEY",
+    "REDIS_HOST",
+    "REDIS_PORT",
+    "REDIS_PASSWORD",
+    "QDRANT_URL",
+    "QDRANT_API_KEY",
+    "DATABASE_URL",
+    "FASTEMBED_CACHE_PATH",
+]
+
+_missing = [var for var in _REQUIRED_ENV_VARS if not os.getenv(var)]
+if _missing:
+    sys.exit(
+        f"[nexusdesk] Missing required environment variables: {', '.join(_missing)}. "
+        "Check your .env file or deployment secrets and restart."
+    )
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 REDIS_HOST = os.getenv("REDIS_HOST")

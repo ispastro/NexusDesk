@@ -1,15 +1,16 @@
-import json
 import asyncio
+import json
+
 from fastapi import APIRouter, Header, HTTPException
+from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 
-from app.config import groq_client, qdrant_client, redis_client, CONFIDENCE_THRESHOLD
+from app.agent.graph import nexus_graph
+from app.config import CONFIDENCE_THRESHOLD, groq_client, redis_client
 from app.services.auth import resolve_tenant_from_api_key
-from app.services.tenants import get_tenant_config
-from app.services.memory import get_history, save_history
-from app.services.retrieval import retrieve_context
-from app.services.tools import AVAILABLE_TOOLS
 from app.services.escalations import log_escalation
+from app.services.memory import get_history, save_history
+from app.services.tenants import get_tenant_config
 
 router = APIRouter()
 
@@ -19,119 +20,144 @@ class ChatRequest(BaseModel):
     message: str
 
 
+def _history_to_lc_messages(history: list[dict]) -> list:
+    """
+    Convert the Redis-persisted history (list of {"role": ..., "content": ...}
+    dicts) into LangChain message objects that the graph state expects.
+    """
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    mapping = {"user": HumanMessage, "assistant": AIMessage}
+    messages = []
+    for entry in history:
+        cls = mapping.get(entry["role"])
+        if cls:
+            messages.append(cls(content=entry["content"]))
+    return messages
+
+
+def _build_scoring_messages(answer: str, tool_was_used: bool) -> list[dict]:
+    tool_hint = (
+        "A tool was already called and returned real, authoritative data. "
+        "If the answer is based on that tool result, confidence should be 80-100.\n\n"
+        if tool_was_used
+        else ""
+    )
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a confidence-scoring assistant. "
+                "Given the answer below, respond ONLY with valid JSON in this exact format:\n"
+                '{"confidence": <0-100 integer>, "reasoning": "brief explanation"}\n\n'
+                + tool_hint
+                + "Confidence guidance:\n"
+                "- 80-100: answer directly and completely addresses the question\n"
+                "- 40-79: partial information, or requires some inference\n"
+                "- 0-39: no relevant information, or answer is a refusal"
+            ),
+        },
+        {"role": "user", "content": f"Answer to score:\n{answer}"},
+    ]
+
+
+def _sync_score(answer: str, tool_was_used: bool) -> tuple[int, str]:
+    """Blocking Groq call — runs in a thread via run_in_executor."""
+    try:
+        response = groq_client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            max_tokens=100,
+            messages=_build_scoring_messages(answer, tool_was_used),
+            response_format={"type": "json_object"},
+        )
+        parsed = json.loads(response.choices[0].message.content)
+        return int(parsed.get("confidence", 0)), parsed.get("reasoning", "")
+    except Exception:
+        return 0, "Failed to score confidence"
+
+
+async def _score_confidence(answer: str, tool_was_used: bool) -> tuple[int, str]:
+    """
+    Post-graph confidence scoring pass.
+
+    The raw Groq client is synchronous.  Running it directly in the async
+    handler would block the entire event loop for the duration of the
+    network call.  We offload it to the default thread-pool executor so
+    FastAPI can continue serving other requests while we wait.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _sync_score, answer, tool_was_used)
+
+
 @router.post("/chat")
 async def chat(request: ChatRequest, x_api_key: str = Header(...)):
+    # ------------------------------------------------------------------
+    # Auth & tenant config
+    # ------------------------------------------------------------------
     tenant_id = await resolve_tenant_from_api_key(x_api_key)
     if tenant_id is None:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
     tenant_config = await get_tenant_config(tenant_id, redis_client)
     if tenant_config is None:
-        return {"error": f"Unknown tenant: {tenant_id}"}
+        raise HTTPException(status_code=404, detail=f"Unknown tenant: {tenant_id}")
 
-    retrieved_context = retrieve_context(request.message, tenant_id, qdrant_client)
+    # ------------------------------------------------------------------
+    # Load conversation history and convert to LangChain messages
+    # ------------------------------------------------------------------
     history = get_history(request.session_id, redis_client)
+    prior_messages = _history_to_lc_messages(history)
 
-    allowed_tool_names = tenant_config.get("allowed_tools", [])
-    tenant_tools = [
-        AVAILABLE_TOOLS[name]["schema"]
-        for name in allowed_tool_names
-        if name in AVAILABLE_TOOLS
-    ]
-
-    base_system_prompt = {
-        "role": "system",
-        "content": (
-            f"{tenant_config['system_prompt']}\n\n"
-            f"Context:\n{retrieved_context}\n\n"
-            "If a tool is available and relevant to the question, use it. "
-            "Otherwise answer directly from the context."
-        )
+    # ------------------------------------------------------------------
+    # Build initial graph state and invoke the graph
+    # ------------------------------------------------------------------
+    initial_state = {
+        "messages": prior_messages + [HumanMessage(content=request.message)],
+        "tenant_id": tenant_id,
+        "system_prompt": tenant_config["system_prompt"],
+        "allowed_tools": tenant_config.get("allowed_tools", []),
+        "retrieved_docs": [],
+        "tool_calls_count": 0,
+        "confidence": None,
+        "escalation_triggered": False,
     }
 
-    messages_to_send = [base_system_prompt] + history + [{"role": "user", "content": request.message}]
+    final_state = await nexus_graph.ainvoke(initial_state)
 
-    first_response = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        max_tokens=500,
-        messages=messages_to_send,
-        tools=tenant_tools if tenant_tools else None,
-    )
+    # ------------------------------------------------------------------
+    # Extract the final answer from the last AI message
+    # ------------------------------------------------------------------
+    answer = ""
+    for msg in reversed(final_state["messages"]):
+        # Skip tool messages — we want the last AIMessage content
+        if getattr(msg, "type", None) == "ai":
+            answer = msg.content or ""
+            break
 
-    first_message = first_response.choices[0].message
-    tool_calls = getattr(first_message, "tool_calls", None)
+    # ------------------------------------------------------------------
+    # Confidence scoring (post-graph, non-blocking for the main response)
+    # ------------------------------------------------------------------
+    tool_was_used = final_state.get("tool_calls_count", 0) > 0
+    confidence, reasoning = await _score_confidence(answer, tool_was_used)
 
-    if tool_calls:
-        messages_to_send.append({
-            "role": "assistant",
-            "content": first_message.content or "",
-            "tool_calls": [tc.model_dump() for tc in tool_calls]
-        })
-
-        for tool_call in tool_calls:
-            tool_name = tool_call.function.name
-            tool_args = json.loads(tool_call.function.arguments)
-
-            if tool_name in AVAILABLE_TOOLS:
-                handler = AVAILABLE_TOOLS[tool_name]["handler"]
-                tool_result = await handler(tenant_id, **tool_args)
-            else:
-                tool_result = {"error": f"Unknown tool: {tool_name}"}
-
-            messages_to_send.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(tool_result)
-            })
-
-    tool_was_used = bool(tool_calls)
-
-    structured_instructions = {
-        "role": "system",
-        "content": (
-            "Respond ONLY with valid JSON in this exact format:\n"
-            '{"answer": "your answer here", "confidence": <0-100 integer>, '
-            '"reasoning": "brief explanation of your confidence level"}\n\n'
-            + (
-                "A tool was already called and returned real, authoritative data above. "
-                "If your answer is based on that tool result, confidence should be 80-100, "
-                "since tool results are ground truth, not inference.\n\n"
-                if tool_was_used else ""
-            ) +
-            "Confidence guidance:\n"
-            "- 80-100: the context or tool result directly and completely answers the question\n"
-            "- 40-79: partial information, or requires some inference\n"
-            "- 0-39: no relevant information available"
-        )
-    }
-
-    final_response = groq_client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        max_tokens=500,
-        messages=messages_to_send + [structured_instructions],
-        response_format={"type": "json_object"}
-    )
-
-    raw_reply = final_response.choices[0].message.content
-
-    try:
-        parsed = json.loads(raw_reply)
-        answer = parsed.get("answer") or ""
-        confidence = parsed.get("confidence")
-        confidence = int(confidence) if confidence is not None else 0
-        reasoning = parsed.get("reasoning") or ""
-    except (json.JSONDecodeError, ValueError, TypeError):
-        answer = raw_reply
-        confidence = 0
-        reasoning = "Failed to parse structured response"
-
+    # ------------------------------------------------------------------
+    # Escalation: fire-and-forget if below threshold
+    # ------------------------------------------------------------------
     escalated = confidence < CONFIDENCE_THRESHOLD
-
     if escalated:
         asyncio.create_task(
-            log_escalation(tenant_id, request.session_id, request.message, confidence, reasoning)
+            log_escalation(
+                tenant_id,
+                request.session_id,
+                request.message,
+                confidence,
+                reasoning,
+            )
         )
 
+    # ------------------------------------------------------------------
+    # Persist updated conversation history to Redis
+    # ------------------------------------------------------------------
     history.append({"role": "user", "content": request.message})
     history.append({"role": "assistant", "content": answer})
     save_history(request.session_id, history, redis_client)
@@ -141,5 +167,5 @@ async def chat(request: ChatRequest, x_api_key: str = Header(...)):
         "reply": answer,
         "confidence": confidence,
         "escalated": escalated,
-        "reasoning": reasoning
+        "reasoning": reasoning,
     }
